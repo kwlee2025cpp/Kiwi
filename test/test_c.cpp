@@ -482,11 +482,53 @@ TEST(KiwiC, FindMorphemesWithPrefix)
 	EXPECT_GT(ret, 0);
 }
 
+// Re-encodes a UTF-16 (kchar16_t) string returned by kiwi_get_morpheme_form_w back
+// to UTF-8 so it can be compared against the UTF-8 accessor's result.
+static std::string reencodeMorphemeFormU16(const kchar16_t* form16)
+{
+	std::string reencoded;
+	for (const kchar16_t* p = form16; *p; ++p)
+	{
+		char32_t cp = *p;
+		if (cp >= 0xD800 && cp <= 0xDBFF && p[1] >= 0xDC00 && p[1] <= 0xDFFF)
+		{
+			cp = 0x10000 + ((cp - 0xD800) << 10) + (*++p - 0xDC00);
+		}
+		if (cp < 0x80) reencoded.push_back((char)cp);
+		else if (cp < 0x800)
+		{
+			reencoded.push_back((char)(0xC0 | (cp >> 6)));
+			reencoded.push_back((char)(0x80 | (cp & 0x3F)));
+		}
+		else if (cp < 0x10000)
+		{
+			reencoded.push_back((char)(0xE0 | (cp >> 12)));
+			reencoded.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+			reencoded.push_back((char)(0x80 | (cp & 0x3F)));
+		}
+		else
+		{
+			reencoded.push_back((char)(0xF0 | (cp >> 18)));
+			reencoded.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+			reencoded.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+			reencoded.push_back((char)(0x80 | (cp & 0x3F)));
+		}
+	}
+	return reencoded;
+}
+
 // Regression test for the UTF-16 morpheme-form accessor. Previously it copied the
 // 16-bit form with wcsncpy, whose unit is wchar_t (32-bit on Linux/macOS), causing
 // a heap-buffer overflow. Re-encoding the returned UTF-16 to UTF-8 and comparing to
-// the UTF-8 accessor catches any truncation/corruption, and trips AddressSanitizer
-// on the pre-fix overflow.
+// the UTF-8 accessor catches any truncation/corruption in the returned content.
+//
+// Note: the wcsncpy overflow does NOT corrupt the returned content — it writes the
+// correct 16-bit units into the valid region and only over-runs the tail — so this
+// equivalence check alone passes even against the buggy code. The overflow is caught
+// by AddressSanitizer, but only reliably when the form is long enough for the
+// over-run (2*(len+1) bytes past a len+1 buffer) to reach a poisoned redzone; short
+// forms can land in allocator slack and slip past. GetMorphemeFormWLongForm below
+// forces a long form so the pre-fix overflow deterministically trips ASan.
 TEST(KiwiC, GetMorphemeFormW)
 {
 	kiwi_h kiwi = reuse_kiwi_instance();
@@ -500,39 +542,50 @@ TEST(KiwiC, GetMorphemeFormW)
 		ASSERT_NE(form8, nullptr);
 		ASSERT_NE(form16, nullptr);
 
-		std::string reencoded;
-		for (const kchar16_t* p = form16; *p; ++p)
-		{
-			char32_t cp = *p;
-			if (cp >= 0xD800 && cp <= 0xDBFF && p[1] >= 0xDC00 && p[1] <= 0xDFFF)
-			{
-				cp = 0x10000 + ((cp - 0xD800) << 10) + (*++p - 0xDC00);
-			}
-			if (cp < 0x80) reencoded.push_back((char)cp);
-			else if (cp < 0x800)
-			{
-				reencoded.push_back((char)(0xC0 | (cp >> 6)));
-				reencoded.push_back((char)(0x80 | (cp & 0x3F)));
-			}
-			else if (cp < 0x10000)
-			{
-				reencoded.push_back((char)(0xE0 | (cp >> 12)));
-				reencoded.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-				reencoded.push_back((char)(0x80 | (cp & 0x3F)));
-			}
-			else
-			{
-				reencoded.push_back((char)(0xF0 | (cp >> 18)));
-				reencoded.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-				reencoded.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-				reencoded.push_back((char)(0x80 | (cp & 0x3F)));
-			}
-		}
-		EXPECT_EQ(reencoded, std::string{ form8 });
+		EXPECT_EQ(reencodeMorphemeFormU16(form16), std::string{ form8 });
 
 		EXPECT_EQ(kiwi_free_morpheme_form(form8), 0);
 		EXPECT_EQ(kiwi_free_morpheme_form((const char*)form16), 0);
 	}
+}
+
+// Deterministic guard for the wcsncpy heap overflow: a long user-added form makes
+// the pre-fix over-run large (here 17 units -> a 68-byte wcsncpy into a 36-byte
+// buffer, 32 bytes past the end) so AddressSanitizer reliably faults on the buggy
+// code, regardless of allocator rounding. The equivalence check additionally
+// verifies the fixed accessor returns the exact form.
+TEST(KiwiC, GetMorphemeFormWLongForm)
+{
+	// 17 distinct Hangul syllables so joinHangul keeps the form at 17 code units.
+	const char* longForm = u8"가나다라마바사아자차카타파하거너더";
+
+	kiwi_builder_h kb = kiwi_builder_init(MODEL_PATH, -1, KIWI_BUILD_DEFAULT, KIWI_DIALECT_STANDARD);
+	ASSERT_NE(kb, nullptr);
+	ASSERT_EQ(kiwi_builder_add_word(kb, longForm, "NNP", 0.0), 0);
+	kiwi_h kw = kiwi_builder_build(kb, nullptr, 0);
+	ASSERT_NE(kw, nullptr);
+	EXPECT_EQ(kiwi_builder_close(kb), 0);
+
+	unsigned int morphemes[8];
+	int ret = kiwi_find_morphemes_with_prefix(kw, longForm, nullptr, -1, morphemes, 8);
+	ASSERT_GT(ret, 0);
+
+	bool found = false;
+	for (int i = 0; i < ret; ++i)
+	{
+		const char* form8 = kiwi_get_morpheme_form(kw, morphemes[i]);
+		const kchar16_t* form16 = kiwi_get_morpheme_form_w(kw, morphemes[i]);
+		ASSERT_NE(form8, nullptr);
+		ASSERT_NE(form16, nullptr);
+
+		if (std::string{ form8 } == longForm) found = true;
+		EXPECT_EQ(reencodeMorphemeFormU16(form16), std::string{ form8 });
+
+		EXPECT_EQ(kiwi_free_morpheme_form(form8), 0);
+		EXPECT_EQ(kiwi_free_morpheme_form((const char*)form16), 0);
+	}
+	EXPECT_TRUE(found);
+	EXPECT_EQ(kiwi_close(kw), 0);
 }
 
 // The subword-tokenizer size guards must reject only genuinely out-of-range buffer
