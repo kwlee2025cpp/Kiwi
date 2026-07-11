@@ -1,0 +1,42 @@
+name: ASan
+
+on:
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  asan:
+    # Optional / advisory job. AddressSanitizer surfaces memory-safety regressions
+    # (heap overflow, use-after-free, ...) but must not block merges yet: it
+    # currently reports a pre-existing SIMD over-read in freezeTrie /
+    # KiwiBuilder::build (see FrozenTrie::Node::findFail). Once that is fixed and
+    # the suite is clean under ASan, drop `continue-on-error` to promote this to a
+    # required gate.
+    continue-on-error: true
+    runs-on: ubuntu-22.04
+    name: "AddressSanitizer (mimalloc off)"
+
+    steps:
+    - uses: actions/checkout@v3
+      with:
+        submodules: true
+        lfs: true
+    - name: Configure Build (ASan, mimalloc off)
+      # mimalloc overrides new/delete and hides heap overflows from ASan, so it
+      # must be turned OFF for ASan to see them. Only kiwi-test is needed.
+      run: |
+        mkdir build-asan && cd build-asan
+        cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKIWI_USE_MIMALLOC=OFF \
+          -DKIWI_BUILD_CLI=OFF -DKIWI_BUILD_EVALUATOR=OFF -DKIWI_BUILD_MODEL_BUILDER=OFF \
+          -DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
+          -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address" ..
+    - name: Build
+      run: cd build-asan && make -j2 kiwi-test
+    - name: Run Unit Test under ASan
+      # Run from the repo root: kiwi-test loads the model from ./models/cong/base.
+      # detect_container_overflow=0 avoids a false positive on Kiwi's custom
+      # allocator; leaks are not the focus here.
+      env:
+        ASAN_OPTIONS: detect_container_overflow=0:detect_leaks=0
+      run: ./build-asan/test/kiwi-test
