@@ -481,3 +481,56 @@ TEST(KiwiC, FindMorphemesWithPrefix)
 	ret = kiwi_find_morphemes_with_prefix(kiwi, u8"", nullptr, -1, morphmes, 10);
 	EXPECT_GT(ret, 0);
 }
+
+// Regression test for the UTF-16 morpheme-form accessor. Previously it copied the
+// 16-bit form with wcsncpy, whose unit is wchar_t (32-bit on Linux/macOS), causing
+// a heap-buffer overflow. Re-encoding the returned UTF-16 to UTF-8 and comparing to
+// the UTF-8 accessor catches any truncation/corruption, and trips AddressSanitizer
+// on the pre-fix overflow.
+TEST(KiwiC, GetMorphemeFormW)
+{
+	kiwi_h kiwi = reuse_kiwi_instance();
+	unsigned int morphemes[10];
+	int ret = kiwi_find_morphemes_with_prefix(kiwi, u8"키", nullptr, -1, morphemes, 10);
+	ASSERT_GT(ret, 0);
+	for (int i = 0; i < ret; ++i)
+	{
+		const char* form8 = kiwi_get_morpheme_form(kiwi, morphemes[i]);
+		const kchar16_t* form16 = kiwi_get_morpheme_form_w(kiwi, morphemes[i]);
+		ASSERT_NE(form8, nullptr);
+		ASSERT_NE(form16, nullptr);
+
+		std::string reencoded;
+		for (const kchar16_t* p = form16; *p; ++p)
+		{
+			char32_t cp = *p;
+			if (cp >= 0xD800 && cp <= 0xDBFF && p[1] >= 0xDC00 && p[1] <= 0xDFFF)
+			{
+				cp = 0x10000 + ((cp - 0xD800) << 10) + (*++p - 0xDC00);
+			}
+			if (cp < 0x80) reencoded.push_back((char)cp);
+			else if (cp < 0x800)
+			{
+				reencoded.push_back((char)(0xC0 | (cp >> 6)));
+				reencoded.push_back((char)(0x80 | (cp & 0x3F)));
+			}
+			else if (cp < 0x10000)
+			{
+				reencoded.push_back((char)(0xE0 | (cp >> 12)));
+				reencoded.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+				reencoded.push_back((char)(0x80 | (cp & 0x3F)));
+			}
+			else
+			{
+				reencoded.push_back((char)(0xF0 | (cp >> 18)));
+				reencoded.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+				reencoded.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+				reencoded.push_back((char)(0x80 | (cp & 0x3F)));
+			}
+		}
+		EXPECT_EQ(reencoded, std::string{ form8 });
+
+		EXPECT_EQ(kiwi_free_morpheme_form(form8), 0);
+		EXPECT_EQ(kiwi_free_morpheme_form((const char*)form16), 0);
+	}
+}

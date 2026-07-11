@@ -1358,7 +1358,11 @@ const kchar16_t* kiwi_get_morpheme_form_w(kiwi_h handle, unsigned int morph_id)
 		if (!morpheme) return nullptr;
 		auto form = joinHangul(morpheme->getForm());
 		auto* buf = new kchar16_t[form.size() + 1];
-		wcsncpy((wchar_t*)buf, (const wchar_t*)form.c_str(), form.size() + 1);
+		// Note: do NOT use wcsncpy here. `form` holds 16-bit char16_t units, but
+		// wchar_t is 32-bit on Linux/macOS, so wcsncpy would read/write in 4-byte
+		// units and overflow this 2-byte-per-element buffer. Copy raw 16-bit units.
+		static_assert(sizeof(kchar16_t) == sizeof(char16_t), "kchar16_t must be 16-bit");
+		std::memcpy(buf, form.c_str(), sizeof(kchar16_t) * (form.size() + 1));
 		return buf;
 	}
 	catch (...)
@@ -1409,6 +1413,7 @@ int kiwi_cong_most_similar_words(kiwi_h handle, unsigned int morph_id, kiwi_simi
 		Kiwi* kiwi = (Kiwi*)handle;
 		auto cong = dynamic_cast<const lm::CoNgramModelBase*>(kiwi->getLangModel());
 		if (!cong) throw invalid_argument{ "The given kiwi object does not have CoNgram language model." };
+		if (top_n < 0) return KIWIERR_INVALID_INDEX;
 		size_t cnt = cong->mostSimilarWords(morph_id, top_n, (pair<uint32_t, float>*)output);
 		return (int)cnt;
 	}
@@ -1444,6 +1449,7 @@ int kiwi_cong_most_similar_contexts(kiwi_h handle, unsigned int context_id, kiwi
 		Kiwi* kiwi = (Kiwi*)handle;
 		auto cong = dynamic_cast<const lm::CoNgramModelBase*>(kiwi->getLangModel());
 		if (!cong) throw invalid_argument{ "The given kiwi object does not have CoNgram language model." };
+		if (top_n < 0) return KIWIERR_INVALID_INDEX;
 		size_t cnt = cong->mostSimilarContexts(context_id, top_n, (pair<uint32_t, float>*)output);
 		return (int)cnt;
 	}
@@ -1479,6 +1485,7 @@ int kiwi_cong_predict_words_from_context(kiwi_h handle, unsigned int context_id,
 		Kiwi* kiwi = (Kiwi*)handle;
 		auto cong = dynamic_cast<const lm::CoNgramModelBase*>(kiwi->getLangModel());
 		if (!cong) throw invalid_argument{ "The given kiwi object does not have CoNgram language model." };
+		if (top_n < 0) return KIWIERR_INVALID_INDEX;
 		size_t cnt = cong->predictWordsFromContext(context_id, top_n, (pair<uint32_t, float>*)output);
 		return (int)cnt;
 	}
@@ -1497,6 +1504,7 @@ int kiwi_cong_predict_words_from_context_diff(kiwi_h handle, unsigned int contex
 		Kiwi* kiwi = (Kiwi*)handle;
 		auto cong = dynamic_cast<const lm::CoNgramModelBase*>(kiwi->getLangModel());
 		if (!cong) throw invalid_argument{ "The given kiwi object does not have CoNgram language model." };
+		if (top_n < 0) return KIWIERR_INVALID_INDEX;
 		size_t cnt = cong->predictWordsFromContextDiff(context_id, bg_context_id, weight, top_n, (pair<uint32_t, float>*)output);
 		return (int)cnt;
 	}
@@ -1515,6 +1523,7 @@ unsigned int kiwi_cong_to_context_id(kiwi_h handle, const unsigned int* morph_id
 		Kiwi* kiwi = (Kiwi*)handle;
 		auto cong = dynamic_cast<const lm::CoNgramModelBase*>(kiwi->getLangModel());
 		if (!cong) throw invalid_argument{ "The given kiwi object does not have CoNgram language model." };
+		if (size < 0 || !morph_ids) return 0;
 		return cong->toContextId(morph_ids, size);
 	}
 	catch (...)
@@ -1843,6 +1852,9 @@ kiwi_swtokenizer_h kiwi_swt_init(const char* path, kiwi_h kiwi)
 int kiwi_swt_encode(kiwi_swtokenizer_h handle, const char* text, int text_size, int* token_ids, int token_ids_buf_size, int* offsets, int offset_buf_size)
 {
 	if (!handle || !text) return KIWIERR_INVALID_HANDLE;
+	// Guard against negative buffer sizes: a negative int would sign-extend to a
+	// huge size_t and defeat the min() clamps below, causing an OOB write.
+	if ((token_ids && token_ids_buf_size < 0) || (offsets && offset_buf_size < 0)) return KIWIERR_INVALID_INDEX;
 	try
 	{
 		vector<pair<uint32_t, uint32_t>> offset;
@@ -1894,6 +1906,9 @@ inline size_t hashVectorInt(const int* data, int size)
 int kiwi_swt_decode(kiwi_swtokenizer_h handle, const int* token_ids, int token_size, char* text, int text_buf_size)
 {
 	if (!handle || !token_ids) return KIWIERR_INVALID_HANDLE;
+	// A negative token_size sign-extends to a huge length and drives an OOB read of
+	// token_ids; a negative text_buf_size defeats the memcpy clamp (OOB write).
+	if (token_size < 0 || (text && text_buf_size < 0)) return KIWIERR_INVALID_INDEX;
 	try
 	{
 		string decoded;
