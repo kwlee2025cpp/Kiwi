@@ -534,3 +534,76 @@ TEST(KiwiC, GetMorphemeFormW)
 		EXPECT_EQ(kiwi_free_morpheme_form((const char*)form16), 0);
 	}
 }
+
+// The subword-tokenizer size guards must reject only genuinely out-of-range buffer
+// sizes. The valid idioms — text_size == -1 (null-terminated) and null-buffer size
+// queries — keep working exactly as before, so encode/decode still round-trips. The
+// negative-buffer-size cases previously sign-extended to a huge size_t and wrote/read
+// out of bounds; they now return KIWIERR_INVALID_INDEX instead.
+TEST(KiwiC, SwtNegativeSizeGuards)
+{
+	kiwi_h okw = reuse_kiwi_instance();
+	kiwi_swtokenizer_h swt = kiwi_swt_init("test/written.tokenizer.json", okw);
+	ASSERT_NE(swt, nullptr);
+
+	const char* text = u8"한국어에 특화된 토크나이저입니다.";
+
+	// --- valid idioms unchanged: size query (null buffer) + text_size == -1 ---
+	int token_size = kiwi_swt_encode(swt, text, -1, nullptr, 0, nullptr, 0);
+	ASSERT_GT(token_size, 0);
+	int* token_ids = (int*)malloc(sizeof(int) * token_size);
+	EXPECT_EQ(kiwi_swt_encode(swt, text, -1, token_ids, token_size, nullptr, 0), token_size);
+
+	int char_size = kiwi_swt_decode(swt, token_ids, token_size, nullptr, 0);
+	ASSERT_GT(char_size, 0);
+	char* char_buf = (char*)malloc(char_size + 1);
+	EXPECT_EQ(kiwi_swt_decode(swt, token_ids, token_size, char_buf, char_size), char_size);
+	char_buf[char_size] = 0;
+	EXPECT_STREQ(text, char_buf); // round-trips exactly as before the patch
+
+	// --- problem cases: negative buffer sizes now rejected (were OOB before) ---
+	int offsets_buf[8];
+	EXPECT_EQ(kiwi_swt_encode(swt, text, -1, token_ids, -1, nullptr, 0), KIWIERR_INVALID_INDEX);
+	EXPECT_EQ(kiwi_swt_encode(swt, text, -1, token_ids, token_size, offsets_buf, -1), KIWIERR_INVALID_INDEX);
+	EXPECT_EQ(kiwi_swt_decode(swt, token_ids, -1, char_buf, char_size), KIWIERR_INVALID_INDEX);
+	EXPECT_EQ(kiwi_swt_decode(swt, token_ids, token_size, char_buf, -1), KIWIERR_INVALID_INDEX);
+
+	free(char_buf);
+	free(token_ids);
+	EXPECT_EQ(kiwi_swt_close(swt), 0);
+}
+
+// The CoNgram size guards must reject only negative top_n / size. A negative value
+// previously sign-extended to a huge size_t and defeated the internal vocab clamp,
+// causing an OOB write/read; it now returns an error sentinel. Valid calls are
+// unaffected — checked here via determinism, which needs no model-specific values.
+TEST(KiwiC, CongNegativeSizeGuards)
+{
+	kiwi_h kiwi = reuse_kiwi_instance();
+	unsigned int morphemes[10];
+	int n = kiwi_find_morphemes_with_prefix(kiwi, u8"키", nullptr, -1, morphemes, 10);
+	ASSERT_GT(n, 0);
+	const unsigned int morph_id = morphemes[0];
+
+	kiwi_similarity_pair_t out1[8], out2[8];
+
+	// --- valid top_n unchanged: never hits the guard, and is deterministic ---
+	int r1 = kiwi_cong_most_similar_words(kiwi, morph_id, out1, 5);
+	int r2 = kiwi_cong_most_similar_words(kiwi, morph_id, out2, 5);
+	EXPECT_NE(r1, KIWIERR_INVALID_INDEX);
+	EXPECT_EQ(r1, r2);
+	if (r1 > 0) EXPECT_EQ(out1[0].id, out2[0].id);
+
+	// --- problem cases: negative top_n now rejected (were OOB writes before) ---
+	EXPECT_EQ(kiwi_cong_most_similar_words(kiwi, morph_id, out1, -1), KIWIERR_INVALID_INDEX);
+	EXPECT_EQ(kiwi_cong_most_similar_contexts(kiwi, 0, out1, -1), KIWIERR_INVALID_INDEX);
+	EXPECT_EQ(kiwi_cong_predict_words_from_context(kiwi, 0, out1, -1), KIWIERR_INVALID_INDEX);
+	EXPECT_EQ(kiwi_cong_predict_words_from_context_diff(kiwi, 0, 0, 0.5f, out1, -1), KIWIERR_INVALID_INDEX);
+
+	// --- to_context_id: valid size deterministic; negative size returns 0 (was OOB read) ---
+	const int ctx_len = n < 3 ? n : 3;
+	unsigned int ctx1 = kiwi_cong_to_context_id(kiwi, morphemes, ctx_len);
+	unsigned int ctx2 = kiwi_cong_to_context_id(kiwi, morphemes, ctx_len);
+	EXPECT_EQ(ctx1, ctx2);
+	EXPECT_EQ(kiwi_cong_to_context_id(kiwi, morphemes, -1), 0u);
+}
